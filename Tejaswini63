@@ -1,0 +1,196 @@
+"""
+Cookie Revenue Prediction
+-------------------------
+This single-file beginner-friendly project simulates (or loads) daily cookie-shop data
+and trains a regression model to predict daily revenue.
+
+Features included:
+- Data simulation when no CSV provided
+- Data loading from CSV (if you have one)
+- Feature engineering (day-of-week, is_weekend, rolling averages)
+- Train/Test split, scaling, model training (RandomForestRegressor by default)
+- Metrics (MAE, RMSE, R2)
+- Save trained model to disk (joblib)
+- Simple prediction example
+
+Usage:
+- As a script: `python Cookie_Revenue_Prediction.py`
+- To run with your data: `python Cookie_Revenue_Prediction.py --data path/to/your.csv`
+  Your CSV should have at least a `date` column and optionally other columns such as
+  `temperature`, `promotion`, `price`, `footfall`, `is_holiday`.
+
+Created for a beginner-level GitHub project. Replace the simulated data with your real CSV
+for production use.
+
+"""
+
+import argparse
+from pathlib import Path
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import train_test_split
+from sklearn.metrics import mean_absolute_error, mean_squared_error, r2_score
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import StandardScaler
+import joblib
+
+
+def simulate_data(start_date='2024-01-01', days=365, seed=42):
+    """Simulate a year's worth of daily cookie-shop data."""
+    rng = np.random.default_rng(seed)
+    dates = pd.date_range(start=start_date, periods=days, freq='D')
+    df = pd.DataFrame({'date': dates})
+
+    # Basic features
+    df['day_of_week'] = df['date'].dt.weekday  # 0=Mon .. 6=Sun
+    df['is_weekend'] = df['day_of_week'].isin([5, 6]).astype(int)
+
+    # Simulated weather temperature (C)
+    df['temperature'] = 10 + 10 * np.sin(2 * np.pi * (df.index / 365)) + rng.normal(0, 3, size=days)
+
+    # Promotion flag (10% of days)
+    promo_days = rng.choice(days, size=int(days * 0.10), replace=False)
+    df['promotion'] = 0
+    df.loc[promo_days, 'promotion'] = 1
+
+    # Holiday flag (approx 8 random days)
+    holiday_days = rng.choice(days, size=8, replace=False)
+    df['is_holiday'] = 0
+    df.loc[holiday_days, 'is_holiday'] = 1
+
+    # Price variation (base price with some noise)
+    df['price'] = 1.50 + rng.normal(0, 0.05, size=days)
+
+    # Footfall depends on temperature, weekend, promotion, holiday
+    base_footfall = 200 + 20 * (df['temperature'] - df['temperature'].mean())
+    base_footfall += 30 * df['is_weekend']
+    base_footfall += 80 * df['promotion']
+    base_footfall += 100 * df['is_holiday']
+    noise = rng.normal(0, 30, size=days)
+    df['footfall'] = (base_footfall + noise).clip(lower=10).round().astype(int)
+
+    # Revenue = footfall * average spend (which depends on price and promotion)
+    df['avg_spend'] = df['price'] * (1 + 0.2 * df['promotion']) + rng.normal(0, 0.1, size=days)
+    df['revenue'] = (df['footfall'] * df['avg_spend']).round(2)
+
+    return df
+
+
+def load_or_simulate(path: Path | None):
+    if path and path.exists():
+        df = pd.read_csv(path, parse_dates=['date'])
+        # Basic checks
+        if 'revenue' not in df.columns:
+            raise ValueError("CSV must include a 'revenue' column for supervised training.")
+        return df
+    else:
+        print('No data file provided or file not found. Simulating data...')
+        return simulate_data()
+
+
+def feature_engineering(df: pd.DataFrame):
+    df = df.copy()
+    # Ensure date exists and is datetime
+    df['date'] = pd.to_datetime(df['date'])
+    df = df.sort_values('date')
+
+    # Day-based features
+    df['day_of_week'] = df['date'].dt.weekday
+    df['is_weekend'] = df['day_of_week'].isin([5, 6]).astype(int)
+
+    # Rolling features: footfall and revenue lag/rolling mean (useful if data has them)
+    if 'footfall' in df.columns:
+        df['footfall_7d_mean'] = df['footfall'].rolling(7, min_periods=1).mean().shift(1).fillna(method='bfill')
+    if 'revenue' in df.columns:
+        df['revenue_7d_mean'] = df['revenue'].rolling(7, min_periods=1).mean().shift(1).fillna(method='bfill')
+
+    # Fill missing numeric columns with median
+    numeric_cols = df.select_dtypes(include=[np.number]).columns.tolist()
+    for c in numeric_cols:
+        df[c] = df[c].fillna(df[c].median())
+
+    # Drop columns that won't be used directly
+    features_to_drop = ['date']
+    X = df.drop(columns=features_to_drop)
+    return X
+
+
+def train_model(X: pd.DataFrame, y: pd.Series):
+    # Simple pipeline with scaling and RandomForest
+    numeric_features = X.select_dtypes(include=[np.number]).columns.tolist()
+
+    pipeline = Pipeline([
+        ('scaler', StandardScaler()),
+        ('model', RandomForestRegressor(n_estimators=200, random_state=42))
+    ])
+
+    pipeline.fit(X[numeric_features], y)
+    return pipeline, numeric_features
+
+
+def evaluate_model(model, numeric_features, X_test, y_test):
+    preds = model.predict(X_test[numeric_features])
+    mae = mean_absolute_error(y_test, preds)
+    rmse = mean_squared_error(y_test, preds, squared=False)
+    r2 = r2_score(y_test, preds)
+    return {'MAE': mae, 'RMSE': rmse, 'R2': r2}, preds
+
+
+def main(args):
+    data_path = Path(args.data) if args.data else None
+    out_dir = Path(args.out_dir)
+    out_dir.mkdir(parents=True, exist_ok=True)
+
+    df = load_or_simulate(data_path)
+
+    # Keep a copy of original for reference
+    df_orig = df.copy()
+
+    # Prepare features
+    X = feature_engineering(df)
+
+    # We expect 'revenue' as the target
+    if 'revenue' not in X.columns:
+        raise ValueError("Target column 'revenue' not found after feature engineering.")
+
+    y = X['revenue']
+    X = X.drop(columns=['revenue'])
+
+    # Train/test split (time-based would be better for real data; here we do random split)
+    X_train, X_test, y_train, y_test = train_test_split(X, y, test_size=0.2, random_state=42)
+
+    model, numeric_features = train_model(X_train, y_train)
+
+    metrics, preds = evaluate_model(model, numeric_features, X_test, y_test)
+
+    print('Evaluation metrics:')
+    for k, v in metrics.items():
+        print(f' - {k}: {v:.4f}')
+
+    # Save model
+    model_path = out_dir / 'cookie_revenue_model.joblib'
+    joblib.dump({'pipeline': model, 'numeric_features': numeric_features}, model_path)
+    print(f'Model saved to: {model_path}')
+
+    # Save a sample predictions CSV
+    results = X_test.copy()
+    results['actual_revenue'] = y_test
+    results['predicted_revenue'] = preds
+    results = results.reset_index(drop=True)
+    pred_path = out_dir / 'sample_predictions.csv'
+    results.to_csv(pred_path, index=False)
+    print(f'Sample predictions saved to: {pred_path}')
+
+    # Simple single-row predict example: take last row of original df's features
+    sample_row = X.iloc[-1:]
+    sample_pred = model.predict(sample_row[numeric_features])[0]
+    print(f"Example prediction for last available day in data: ₹{sample_pred:.2f}")
+
+
+if __name__ == '__main__':
+    parser = argparse.ArgumentParser(description='Cookie revenue prediction beginner project')
+    parser.add_argument('--data', type=str, default=None, help='Path to CSV file with historical data')
+    parser.add_argument('--out-dir', type=str, default='output', help='Directory to save model and outputs')
+    args = parser.parse_args()
+    main(args)
